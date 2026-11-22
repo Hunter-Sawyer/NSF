@@ -147,6 +147,33 @@ CHARGE_TOOL = {
 }
 
 
+def normalize_decision(decision):
+    """
+    Undo JSON typing slips without changing what the model chose. Llama's
+    tool-call output gives every value as a string ("false", "null", "46"),
+    and "false" is truthy in Python. Values that can't be read stay as they
+    are, so the caller still rejects them.
+    """
+    d = dict(decision)
+    for key, value in d.items():
+        if isinstance(value, str) and value.strip().lower() in ("null", "none", ""):
+            d[key] = None
+    charge = d.get("charge")
+    if isinstance(charge, str) and charge.strip().lower() in ("true", "false"):
+        d["charge"] = charge.strip().lower() == "true"
+    target = d.get("target_soc")
+    try:
+        if isinstance(target, str):
+            target = float(target.strip().rstrip("%"))
+        if isinstance(target, float) and target.is_integer():
+            d["target_soc"] = int(target)
+    except ValueError:
+        pass
+    if isinstance(d.get("station_id"), int):
+        d["station_id"] = str(d["station_id"])
+    return d
+
+
 class LLMPolicy:
     """
     One OpenAI-compatible chat call per EV leg, sent concurrently for legs
@@ -253,6 +280,14 @@ class LLMPolicy:
                 return fallback, {**info, "llm_fallback": f"request_failed: {e}"}
             info.update(llm_latency_s=round(latency, 3), llm_cached=cached,
                         llm_decision=json.dumps(decision))
+            if not isinstance(decision, dict):
+                return fallback, {**info, "llm_fallback": f"invalid_decision: {decision}"}
+            normalized = normalize_decision(decision)
+            if normalized != decision:
+                info["llm_normalized"] = True
+                decision = normalized
+            if isinstance(decision.get("charge"), str):    # e.g. "yes"; never truthy-by-accident
+                return fallback, {**info, "llm_fallback": f"invalid_decision: {decision}"}
             if not decision.get("charge"):
                 return None, info
             sid, target = decision.get("station_id"), decision.get("target_soc")
