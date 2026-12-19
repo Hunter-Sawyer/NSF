@@ -290,6 +290,11 @@ def _remember_battery_levels(battery_state):
             continue
 
 
+def _home_power(home_charge_power_w, key):
+    """Home charger power (W) for a car: one value for all, or a per-car function (0 = no charger)."""
+    return float(home_charge_power_w(key) if callable(home_charge_power_w) else home_charge_power_w)
+
+
 def _default_initial_charge(key, capacity):
     return random.gauss(0.5 * capacity, 0.1 * capacity)
 
@@ -389,12 +394,13 @@ def _prepare_dispatch(
     _remember_home_edge(vehicle_id, route, home_edges)
 
     home_arrival = home_state.get(household)
+    home_power_w = _home_power(home_charge_power_w, household)
     capacity, charge, home_energy_added = _initialize_battery(
         vehicle_id,
         battery_state,
         home_state,
         current_time,
-        home_charge_power_w,
+        home_power_w,
         home_charge_efficiency,
         initial_charge_fn,
         verbose,
@@ -403,14 +409,14 @@ def _prepare_dispatch(
     if home_sessions is not None and home_arrival is not None and home_energy_added > 0:
         # Charging is applied as a lump sum at departure; for demand curves,
         # place it from arrival home at the home charger's rate.
-        hours = home_energy_added / (home_charge_power_w * home_charge_efficiency)
+        hours = home_energy_added / (home_power_w * home_charge_efficiency)
         home_sessions.append({
             "household": household,
             "home_edge": home_edges.get(household),
             "start_s": home_arrival["arrival_time"],
             "end_s": home_arrival["arrival_time"] + hours * 3600.0,
             "energy_wh": home_energy_added,
-            "power_w": home_charge_power_w,
+            "power_w": home_power_w,
         })
     destination_edge = route[-1]
 
@@ -439,7 +445,7 @@ def _prepare_dispatch(
         "charge_target_soc": charge_target_soc,
         "current_time": current_time,
         "is_home_return": info["is_home_return"],
-        "home_charge_power_w": home_charge_power_w,
+        "home_charge_power_w": home_power_w,
     }
 
 
@@ -569,6 +575,8 @@ def run_traci_simulation(
     change in the number of vehicles at a station -- the raw data any
     real-world demand format can be rebuilt from;
     ``initial_charge_fn`` sets a household's first battery level;
+    ``home_charge_power_w`` may be a function of the car key (hXcY) giving
+    that car's home charger power, 0 for none;
     ``verbose=False`` silences the per-step prints. Vehicles are handled in
     sorted ID order each step so runs don't depend on Python's hash seed.
     """
@@ -898,6 +906,7 @@ def run_traci_simulation(
             home_edge = home_edges.get(household)
             households.append({"household": household,
                                "capacity_wh": household_capacity[household],
+                               "home_charge_power_w": _home_power(home_charge_power_w, household),
                                "home_edge": home_edge, **_edge_location(home_edge)})
     finally:
         try:

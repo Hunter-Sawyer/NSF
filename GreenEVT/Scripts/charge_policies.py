@@ -118,6 +118,7 @@ USER_TEMPLATE = """Leg context:
 - Time of day: {clock}
 - Current SoC: {soc:.1f}% of a {cap_kwh:.1f} kWh battery
 - This leg ends {destination}
+- Home charging: {home}
 - Driving straight there: {direct_min:.1f} min, uses about {direct_pct:.1f}% SoC, predicted arrival SoC {direct_arrival:.1f}%
 - Public chargers you could stop at (sorted by detour):
 {stations}
@@ -258,13 +259,14 @@ class LLMPolicy:
                 kw=power / 1000.0, rate=cap * 0.1 / (power * 0.95) * 60.0,
                 occ=c["vehicles_at_station"]))
         t = int(state["current_time"])
+        home_kw = (state.get("home_charge_power_w") or 0.0) / 1000.0
         baseline_energy = baseline["distance"] * wh_per_m
         user = USER_TEMPLATE.format(
             clock=f"day {t // 86400 + 1}, {t % 86400 // 3600:02d}:{t % 3600 // 60:02d}",
             soc=pct(charge), cap_kwh=cap / 1000.0,
-            destination=(f"at home, where you can charge overnight at "
-                         f"{state['home_charge_power_w'] / 1000:.1f} kW" if state["is_home_return"]
-                         else "away from home (no home charger there)"),
+            destination=("at home" if state["is_home_return"] else "away from home (no home charger there)"),
+            home=(f"you have a {home_kw:.1f} kW charger at home" if home_kw > 0
+                  else "you have no charger at home, so you can only charge at public chargers"),
             direct_min=baseline["travel_time"] / 60.0, direct_pct=pct(baseline_energy),
             direct_arrival=pct(charge - baseline_energy),
             stations="\n".join(lines) or "  (none reachable)")

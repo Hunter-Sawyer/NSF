@@ -45,6 +45,8 @@ appear, so both can be submitted back to back.
 | `Scripts/traci_testing.py` | the team's multi-day sim; takes an optional `charge_policy` plus decision / leg / demand logs (default behavior unchanged) |
 | `Scripts/charge_eval.py` | runs the sim once per policy, writes per-leg `trips.csv` and a side-by-side `summary.csv` |
 | `Scripts/charge_policies.py` | the three policies + LLM client (stdlib HTTP only) |
+| `Scripts/ev_per_car.py` | rewrites a route file so EV is per car, not per trip (section 3) |
+| `Scripts/home_charging_mix.csv` | housing shares and home-charger odds per housing type (section 3) |
 | `Scripts/combine_summaries.py` | merges `summary.csv` from several sim jobs into one table |
 | `Scripts/replay_decisions.py`, `Scripts/hpc/run_replay.slurm` | replays logged decision states through any policies/models (section 4) |
 | `Scripts/hpc/setup_sim_env.sh`, `requirements.txt` | sim venv (SUMO from the `eclipse-sumo` wheel) |
@@ -168,7 +170,7 @@ cd <repo>/GreenEVT/llm_server
 SERVER=$(sbatch --parsable --time=03:00:00 --export=ALL,MODEL=Qwen/Qwen3-4B serve_model.slurm)
 
 cd ../Scripts/hpc
-SMOKE=NET=hpc/smoke/dummy_grid.net.xml,ROUTES=hpc/smoke/routes.xml,CHARGERS=hpc/smoke/chargers.xml,DAYS=2,EXTRA_ARGS="--soc-mean 25"
+SMOKE=NET=hpc/smoke/dummy_grid.net.xml,ROUTES=hpc/smoke/routes.xml,CHARGERS=hpc/smoke/chargers.xml,DAYS=2,EXTRA_ARGS="--home-mix legacy --soc-mean 25"
 
 # base + risk need no GPU: runs right away, done in a few minutes
 sbatch --time=01:00:00 --export=ALL,$SMOKE,POLICIES="base risk" run_charge_eval.slurm
@@ -236,12 +238,36 @@ policy is normal -- SUMO is still starting up.
 
 Use the team's 1-day ActivityGen route file `6_179_rou.xml` (`DAYS=1`), the
 PA network, and the real-charger file `chargers_palo_alto.xml` (see
-"Chargers" below). Leave out the tracker: it writes every job's counts to one
+"Chargers" below).
+
+**Make EVs per car first.** The team's `assign_vehicles_new_vtype` picks 15%
+of *trips*, so most cars switch between EV and gas from trip to trip (854 of
+917 EV-using cars in `6_179_rou.xml`), which breaks the battery and
+home-charging chain. Rewrite the file once so 15% of *cars* are EVs on every
+trip (only the `type` attributes change):
+
+```bash
+python ev_per_car.py <6_179_rou.xml> <6_179_ev_per_car_rou.xml> --share 0.15 --seed 42
+```
+
+and use `6_179_ev_per_car_rou.xml` as `ROUTES` below.
+
+**Home charging** comes from `home_charging_mix.csv` by default: each
+household draws a housing type at Palo Alto's Census shares (ACS 2019-2023,
+B25032: single-family 64.8%, 2-4 units 4.4%, 5+ units 30.9%), then a home
+charger with that type's odds. Overall that gives about 35% none, 34% Level 1
+(1.44 kW) and 31% Level 2 (7.2 kW). The first-leg SoC depends on the charger
+(`--start-soc`, default `none=45:20,level1=65:15,level2=85:10`, mean:sd in %).
+The charger odds and starting SoCs are assumptions; change them in the CSV or
+with `EXTRA_ARGS`. Each household's draw is in `households.csv`, and the LLM
+prompt tells the driver whether they have a home charger.
+`EXTRA_ARGS=--home-mix legacy` restores the old setup (every home 7.2 kW,
+SoC N(50, 10)); on the smoke test it reproduces the earlier numbers exactly. Leave out the tracker: it writes every job's counts to one
 fixed file, so parallel jobs would overwrite each other, and the charging
 evaluation doesn't use it.
 
 ```bash
-PA="NET=<PA.network.net.xml>,ROUTES=<6_179_rou.xml>,CHARGERS=./chargers_palo_alto.xml,DAYS=1,SEED=42"
+PA="NET=<PA.network.net.xml>,ROUTES=<6_179_ev_per_car_rou.xml>,CHARGERS=./chargers_palo_alto.xml,DAYS=1,SEED=42"
 MODELS="Qwen/Qwen3-4B Qwen/Qwen3-8B meta-llama/Llama-3.2-1B-Instruct meta-llama/Llama-3.2-3B-Instruct meta-llama/Llama-3.1-8B-Instruct"
 
 # one GPU job per model

@@ -17,17 +17,107 @@ level comes from an RNG seeded by (seed, household), SUMO gets the same
 --seed, and riskiness is seeded per household. Battery state carries over
 between a household's legs and home charging applies, exactly as in the
 main sim; only the charge decision differs.
+
+Home charging (--home-mix): each household (hX, shared by its cars hXcY)
+draws a housing type at Census shares for Palo Alto (ACS 2019-2023 5-year,
+table B25032, occupied units: single-family 64.8%, 2-4 units 4.4%, 5+ units
+30.9%) and then a home charger (none / Level 1 / Level 2) with odds per
+housing type. Those odds, and the starting SoC per charger type
+(--start-soc), are our assumptions, not measured. Both draws are seeded by
+(seed, household), so every policy sees the same households.
+--home-mix legacy restores the old setup: every home has a 7.2 kW charger
+and the first SoC is N(--soc-mean, --soc-sd).
 """
 import argparse
+import bisect
 import csv
 import gzip
 import json
 import os
 import random
+import re
 import statistics
 
 import charge_policies
 import traci_testing
+
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+CHARGERS = ("none", "level1", "level2")
+
+
+def household_of(car_key):
+    """ActivityGen car key hXcY -> household hX (cars of one household share a home)."""
+    m = re.match(r"^(h\d+)c\d+$", car_key)
+    return m.group(1) if m else car_key
+
+
+def _weighted(rng, items):
+    """items: [(value, weight)]; one seeded draw."""
+    total = sum(w for _, w in items)
+    cum, acc = [], 0.0
+    for _, w in items:
+        acc += w / total
+        cum.append(acc)
+    return items[min(bisect.bisect(cum, rng.random()), len(items) - 1)][0]
+
+
+class HomeCharging:
+    """Per-household housing type, home charger and starting SoC (see module docstring)."""
+
+    def __init__(self, args):
+        self.args = args
+        self.legacy = args.home_mix == "legacy"
+        self.mix = [] if self.legacy else self._load(args.home_mix)
+        self.kw = {"none": 0.0, "level1": args.level1_kw, "level2": args.level2_kw}
+        self.start_soc = self._parse_start_soc(args.start_soc)
+        self.profiles = {}
+
+    @staticmethod
+    def _load(path):
+        if not os.path.isabs(path) and not os.path.exists(path):
+            path = os.path.join(SCRIPT_DIR, path)
+        with open(path, newline="") as f:
+            return [(r["housing"], float(r["share"]), {c: float(r[c]) for c in CHARGERS})
+                    for r in csv.DictReader(f)]
+
+    @staticmethod
+    def _parse_start_soc(text):
+        out = {}
+        for part in text.split(","):
+            name, spec = part.split("=")
+            mean, sd = spec.split(":")
+            out[name.strip()] = (float(mean), float(sd))
+        missing = set(CHARGERS) - set(out)
+        if missing:
+            raise SystemExit(f"--start-soc is missing {sorted(missing)}")
+        return out
+
+    def profile(self, car_key):
+        household = household_of(car_key)
+        if household not in self.profiles:
+            if self.legacy:
+                self.profiles[household] = {"household": household, "housing": "",
+                                            "charger": "legacy", "power_w": traci_testing.HOME_CHARGE_POWER_W}
+            else:
+                rng = random.Random(f"{self.args.seed}:home:{household}")
+                housing = _weighted(rng, [(h, share) for h, share, _ in self.mix])
+                odds = next(o for h, _, o in self.mix if h == housing)
+                charger = _weighted(rng, [(c, odds[c]) for c in CHARGERS])
+                self.profiles[household] = {"household": household, "housing": housing,
+                                            "charger": charger, "power_w": self.kw[charger] * 1000.0}
+        return self.profiles[household]
+
+    def power_w(self, car_key):
+        return self.profile(car_key)["power_w"]
+
+    def initial_charge(self, car_key, capacity):
+        rng = random.Random(f"{self.args.seed}:{car_key}")
+        if self.legacy:
+            mean, sd, lo = self.args.soc_mean, self.args.soc_sd, 1.0
+        else:
+            (mean, sd), lo = self.start_soc[self.profile(car_key)["charger"]], 5.0
+        soc = min(100.0, max(lo, rng.gauss(mean, sd)))
+        return soc / 100.0 * capacity
 
 
 def write_csv(path, rows, fields=None):
@@ -81,10 +171,8 @@ def summarize(name, legs, totals, depleted_soc):
 def run_policy(policy, args, out_dir):
     os.makedirs(out_dir, exist_ok=True)
 
-    def initial_charge(household, capacity):
-        rng = random.Random(f"{args.seed}:{household}")
-        soc = min(100.0, max(1.0, rng.gauss(args.soc_mean, args.soc_sd)))
-        return soc / 100.0 * capacity
+    home = HomeCharging(args)
+    initial_charge = home.initial_charge
 
     legs, decisions, home_sessions, station_demand = [], [], [], {}
     charge_events, station_occupancy = [], []
@@ -99,6 +187,7 @@ def run_policy(policy, args, out_dir):
             charging_totals_file=os.path.join(out_dir, "charging_totals.csv"),
             charge_policy=policy,
             initial_charge_fn=initial_charge,
+            home_charge_power_w=home.power_w,
             trip_log=legs,
             decision_log=decisions,
             home_sessions=home_sessions,
@@ -145,8 +234,12 @@ def run_policy(policy, args, out_dir):
     write_csv(os.path.join(out_dir, "stations.csv"), totals["stations"],
               ["station", "lane", "edge", "start_pos", "end_pos", "power_w", "efficiency",
                "x", "y", "lon", "lat"])
+    for row in totals["households"]:
+        prof = home.profile(row["household"])
+        row.update(home_household=prof["household"], housing=prof["housing"], home_charger=prof["charger"])
     write_csv(os.path.join(out_dir, "households.csv"), totals["households"],
-              ["household", "capacity_wh", "home_edge", "x", "y", "lon", "lat"])
+              ["household", "home_household", "housing", "home_charger", "home_charge_power_w",
+               "capacity_wh", "home_edge", "x", "y", "lon", "lat"])
     write_csv(os.path.join(out_dir, "home_sessions.csv"), home_sessions,
               ["household", "home_edge", "start_s", "end_s", "energy_wh", "power_w"])
     write_csv(os.path.join(out_dir, "home_pending.csv"), totals["home_pending"],
@@ -154,7 +247,8 @@ def run_policy(policy, args, out_dir):
     with open(os.path.join(out_dir, "run_info.json"), "w") as f:
         json.dump({"policy": policy.name, "step_length_s": totals["step_length_s"],
                    "simulation_days": args.days, "seed": args.seed,
-                   "home_charge_power_w": traci_testing.HOME_CHARGE_POWER_W,
+                   "home_charge_power_w": traci_testing.HOME_CHARGE_POWER_W if home.legacy else None,
+                   "home_mix": home.mix, "home_charger_kw": home.kw, "start_soc": home.start_soc,
                    "home_charge_efficiency": traci_testing.HOME_CHARGE_EFFICIENCY,
                    "args": {k: v for k, v in vars(args).items() if not k.startswith("llm_endpoint")}},
                   f, indent=1, sort_keys=True)
@@ -173,9 +267,16 @@ def main():
                    choices=["base", "risk", "llm"])
     p.add_argument("--out", default="./charge_eval_out")
     p.add_argument("--seed", type=int, default=42)
+    p.add_argument("--home-mix", default="home_charging_mix.csv",
+                   help="CSV of housing shares and home-charger odds per housing type, or 'legacy' "
+                        "(every home 7.2 kW, first SoC from --soc-mean/--soc-sd)")
+    p.add_argument("--level1-kw", type=float, default=1.44, help="Level 1 power (120 V x 12 A)")
+    p.add_argument("--level2-kw", type=float, default=traci_testing.HOME_CHARGE_POWER_W / 1000.0)
+    p.add_argument("--start-soc", default="none=45:20,level1=65:15,level2=85:10",
+                   help="first-leg SoC %% per home charger, as charger=mean:sd (clamped to 5-100)")
     p.add_argument("--soc-mean", type=float, default=50.0,
-                   help="mean first-leg SoC per household, %% (the sim's own default is 50)")
-    p.add_argument("--soc-sd", type=float, default=10.0)
+                   help="legacy only: mean first-leg SoC per household, %% (the sim's own default is 50)")
+    p.add_argument("--soc-sd", type=float, default=10.0, help="legacy only")
     p.add_argument("--wh-per-m", type=float, default=0.20,
                    help="energy estimate used for decisions (the sim's default 0.20 Wh/m)")
     p.add_argument("--depleted-soc", type=float, default=0.5,
